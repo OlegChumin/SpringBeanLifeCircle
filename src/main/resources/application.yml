@@ -1,0 +1,16 @@
+spring:
+  application:
+    name: SpringBeanLifeCircle
+  main:
+    allow-circular-references: false
+
+demo:
+  runners:
+    enabled: true
+
+logging:
+  level:
+    root: INFO
+    org.example.springbeanlifecircle: INFO
+  pattern:
+    console: "%msg%n"
