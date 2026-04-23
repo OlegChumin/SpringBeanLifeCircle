@@ -1,0 +1,244 @@
+@startuml
+title Детальный жизненный цикл Spring Bean\n(Spring Boot 3 / ApplicationContext)
+
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName Consolas
+skinparam activity {
+  BackgroundColor #F8F9FA
+  BorderColor #2F4F4F
+  DiamondBackgroundColor #FFF4CC
+  DiamondBorderColor #8A6D3B
+  ArrowColor #2F4F4F
+  StartColor #6DB33F
+  EndColor #C0392B
+  BarColor #5B8DEF
+}
+skinparam note {
+  BackgroundColor #FFFBEA
+  BorderColor #B7950B
+}
+
+start
+
+:Старт приложения;\nSpringApplication.run(...);
+
+:Создание и подготовка ApplicationContext;
+
+:Регистрация BeanDefinition;\n@Component, @Bean, @Configuration,\nFactoryBean, infrastructure beans;
+note right
+На этом этапе у контейнера уже есть описание бина:
+- имя
+- класс
+- scope
+- lazy / non-lazy
+- depends-on
+- init / destroy callbacks
+- роль (user / infrastructure)
+
+Но реального объекта еще нет.
+end note
+
+:Выполнение BeanDefinitionRegistryPostProcessor\n(если есть);
+
+:Выполнение BeanFactoryPostProcessor;
+note right
+Здесь можно менять только метаданные:
+- PropertyValues
+- scope
+- depends-on
+- description
+- role
+
+В проекте это показывает
+BeanDefinitionMutationPostProcessor.
+end note
+
+if (Бин lazy?) then (да)
+  :BeanDefinition остается в контейнере,\nно создание экземпляра откладывается;
+  note right
+  @Lazy не отменяет регистрацию бина.\n
+  Он только сдвигает момент реального создания объекта\nдо первого запроса к контейнеру или первого использования зависимости.
+  end note
+else (нет)
+endif
+
+if (Scope = singleton?) then (да)
+  :Контейнер eager-создает singleton\nво время refresh();
+else (нет)
+  if (Scope = prototype?) then (да)
+    :Контейнер создаст prototype\nтолько при getBean()/ObjectProvider.getObject();
+  else (request / другой scope)
+    :Контейнер регистрирует scoped proxy\nили scope-aware фабрику;\nреальный target будет создан позже;
+  endif
+endif
+
+:Выбор стратегии создания:\nконструктор / factory method / FactoryBean;
+
+if (Это FactoryBean?) then (да)
+  :Создание самого FactoryBean как обычного бина;
+  :Aware + init callbacks у FactoryBean;
+  :BeanPostProcessor для FactoryBean;
+  :При запросе обычного имени бина\nFactoryBean#getObject() создает продукт;
+  note right
+  Важно различать:
+  - expensiveReportEngine -> продукт фабрики
+  - &expensiveReportEngine -> сам FactoryBean
+  end note
+else (нет)
+endif
+
+:Instantiate bean;\nконструктор / factory method;
+note right
+В проекте это видно по логам:
+- REPORT-CTOR
+- CLIENT-CTOR
+- CACHE-CTOR
+- PROXY-TARGET-CTOR
+end note
+
+:Заполнение свойств и внедрение зависимостей;\n@Autowired / constructor injection / setter injection;
+
+if (Есть circular dependency?) then (да)
+  if (Constructor injection cycle?) then (да)
+    :Ошибка BeanCurrentlyInCreationException /\nBeanCreationException;
+    note right
+    В Spring Boot 3 по умолчанию\nциклические зависимости не разрешаются.
+
+    В проекте это показано в isolated context:
+    CircularDependencyShowcase.
+    end note
+    stop
+  else (нет)
+    :Возможны особые сценарии раннего exposing singleton,\nно это нежелательно;
+  endif
+else (нет)
+endif
+
+:Вызов Aware-интерфейсов;\nBeanNameAware -> BeanFactoryAware -> ApplicationContextAware;
+note right
+В проекте это видно в ReportGenerator:
+- setBeanName(...)
+- setBeanFactory(...)
+- setApplicationContext(...)
+end note
+
+:BeanPostProcessor.postProcessBeforeInitialization(...);
+note right
+На этой стадии объект уже существует,\nно init callbacks еще не завершены.
+end note
+
+:@PostConstruct;
+
+:InitializingBean.afterPropertiesSet();
+
+:custom initMethod;
+
+:BeanPostProcessor.postProcessAfterInitialization(...);
+note right
+Именно здесь часто появляется proxy.
+
+Если BeanPostProcessor решит обернуть объект,
+то контейнер начнет отдавать уже прокси,
+а не исходный target.
+end note
+
+if (Нужен AOP / scoped proxy / иная обертка?) then (да)
+  :Создание proxy-объекта;\nJDK dynamic proxy или CGLIB proxy;
+  note right
+  Важный вывод:
+  @PostConstruct, afterPropertiesSet и initMethod
+  обычно вызываются у target-объекта,
+  а в контейнер может попасть уже proxy.
+
+  В проекте это видно на:
+  - ProxiedReportService + Aspect
+  - RequestScopedNotificationContext + scoped proxy
+  end note
+else (нет)
+endif
+
+if (Scope = request и внедрение идет в singleton?) then (да)
+  :В singleton внедряется scoped proxy;
+  :Реальный request-scoped target\nбудет создан при входящем HTTP-запросе;
+  note right
+  Каждый HTTP-запрос получает новый target.
+  Прокси при этом остается ссылкой,\nкоторую singleton держит у себя постоянно.
+  end note
+else (нет)
+endif
+
+if (Scope = prototype?) then (да)
+  :Контейнер возвращает prototype-объект вызывающему коду;
+  note right
+  На этом автоматическое сопровождение prototype\nфактически заканчивается.
+  end note
+else (нет)
+endif
+
+:После создания всех singleton:\nSmartInitializingSingleton.afterSingletonsInstantiated();
+
+:LifecycleProcessor запускает SmartLifecycle.start();
+
+:Публикация ContextRefreshedEvent;
+
+:Запуск CommandLineRunner / ApplicationRunner;
+
+if (Ленивый бин реально понадобился позже?) then (да)
+  :Первое обращение к lazy bean;
+  :Повторение полного create/init pipeline\nуже в момент использования;
+  note right
+  В проекте это видно на LazyNotificationSender,
+  который создается только при вызове notifyOps(...).
+  end note
+else (нет)
+endif
+
+if (Бин request-scoped и пришел HTTP-запрос?) then (да)
+  :Создание request-scoped target;\ninstantiate -> inject -> aware -> BPP -> init;
+  :Обработка запроса через scoped proxy;
+  :Завершение HTTP-запроса;
+  :@PreDestroy / destroy callbacks у request-scoped target;
+else (нет)
+endif
+
+:Приложение работает;
+
+:Начало shutdown;\ncontext.close() / JVM shutdown hook;
+
+:Публикация ContextClosedEvent;
+
+:LifecycleProcessor вызывает SmartLifecycle.stop();
+
+if (Scope = singleton?) then (да)
+  :DestructionAwareBeanPostProcessor.postProcessBeforeDestruction(...);
+  :@PreDestroy;
+  :DisposableBean.destroy();
+  :custom destroyMethod;
+  note right
+  В проекте это видно на:
+  - ReportGenerator
+  - ConnectionClient
+  - CacheStore
+  - LazyNotificationSender
+  end note
+else (нет)
+  if (Scope = prototype?) then (да)
+    :Контейнер НЕ вызывает destroy автоматически;
+    note right
+    Это одна из самых важных особенностей prototype.
+
+    Если нужно завершение:
+    вызывающий код должен сам вызвать destroy,
+    например через AutowireCapableBeanFactory.destroyBean(...).
+    end note
+  else (request / иной scope)
+    :Destroy зависит от конкретного scope;\nнапример request target завершается в конце HTTP-запроса;
+  endif
+endif
+
+:Закрытие ApplicationContext;
+
+stop
+
+@enduml
